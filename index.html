@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>لیزرتگ موبایل</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#111;color:#fff;font-family:Tahoma,sans-serif;overflow:hidden}
+video,#fx{position:fixed;inset:0;width:100%;height:100%}
+video{object-fit:cover}
+#fx{touch-action:none}
+#menu{position:fixed;inset:0;background:#111;z-index:5;padding:20px;overflow:auto;text-align:center}
+button,input,select{font:inherit;font-size:17px;padding:11px;margin:5px;border-radius:10px;border:0}
+button{background:#e53935;color:#fff}
+#hud{position:fixed;top:0;left:0;right:0;z-index:2;display:flex;justify-content:space-between;padding:12px;background:#0008;pointer-events:none}
+#bar{position:fixed;bottom:10px;left:0;right:0;z-index:2;text-align:center}
+#msg{position:fixed;top:60px;width:100%;text-align:center;z-index:2;font-size:22px;text-shadow:0 0 5px #000;pointer-events:none}
+</style>
+</head>
+<body>
+<video id="v" playsinline muted autoplay></video>
+<canvas id="fx"></canvas>
+<div id="hud"><span id="me"></span><span id="foe"></span></div>
+<div id="msg"></div>
+<div id="bar">
+  <button id="cal">تنظیم رنگ هدف</button>
+  <button id="again">بازی دوباره</button>
+</div>
+
+<div id="menu">
+  <h2>🔫 لیزرتگ موبایل</h2>
+  <p>رنگ مقوای روی سینه حریف:<br>
+  <select id="color">
+    <option value="120">سبز</option>
+    <option value="320">صورتی</option>
+    <option value="220">آبی</option>
+    <option value="30">نارنجی</option>
+  </select></p>
+  <button id="solo">تمرین با یک گوشی</button>
+  <hr>
+  <button id="host">ساخت اتاق (گوشی اول)</button>
+  <p>یا</p>
+  <input id="code" inputmode="numeric" placeholder="کد اتاق">
+  <button id="join">ورود (گوشی دوم)</button>
+  <p id="status"></p>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const v = $('v'), fx = $('fx'), ctx = fx.getContext('2d');
+const grab = document.createElement('canvas');
+const gctx = grab.getContext('2d', {willReadFrequently: true});
+const PREFIX = 'lasertag-fa-';
+let hp = 10, foeHp = 10, hue = 120, conn = null, peer = null;
+let solo = false, playing = false, calibrating = false, lastShot = 0, audio, track;
+
+function resize(){ fx.width = innerWidth; fx.height = innerHeight; }
+addEventListener('resize', resize); resize();
+
+function say(t){ $('msg').textContent = t; clearTimeout(say.t); say.t = setTimeout(() => $('msg').textContent = '', 1500); }
+function hud(){
+  $('me').textContent = 'من: ' + '❤️' + hp;
+  $('foe').textContent = (solo ? 'هدف: ' : 'حریف: ') + '❤️' + foeHp;
+}
+function beep(freq, dur){
+  if (!audio) return;
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.type = 'sawtooth'; o.frequency.value = freq;
+  g.gain.setValueAtTime(0.3, audio.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + dur);
+  o.connect(g); g.connect(audio.destination);
+  o.start(); o.stop(audio.currentTime + dur);
+}
+
+async function startCamera(){
+  audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+  audio.resume();
+  if (track) return true;
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'environment', width: {ideal: 1280}}});
+    v.srcObject = s; await v.play();
+    track = s.getVideoTracks()[0];
+    return true;
+  } catch (e) {
+    $('status').textContent = 'دوربین باز نشد. صفحه باید HTTPS باشد و اجازه دوربین بدهید.';
+    return false;
+  }
+}
+
+function begin(){
+  $('menu').style.display = 'none';
+  hp = foeHp = 10; playing = true; hud(); say('شروع!');
+}
+
+function rgb2hsv(r, g, b){
+  const max = Math.max(r,g,b), d = max - Math.min(r,g,b);
+  let h = 0;
+  if (d) {
+    if (max === r) h = ((g - b) / d + 6) % 6;
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+  }
+  return [h * 60, max ? d / max : 0, max / 255];
+}
+
+// خواندن پیکسل‌های اطراف نقطه لمس‌شده
+function sample(x, y){
+  if (!v.videoWidth) return null;
+  const scale = Math.max(fx.width / v.videoWidth, fx.height / v.videoHeight);
+  const vx = (x - (fx.width - v.videoWidth * scale) / 2) / scale;
+  const vy = (y - (fx.height - v.videoHeight * scale) / 2) / scale;
+  const N = 24;
+  grab.width = grab.height = N;
+  gctx.drawImage(v, vx - N/2, vy - N/2, N, N, 0, 0, N, N);
+  return gctx.getImageData(0, 0, N, N).data;
+}
+
+function isHit(d){
+  let n = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    const [h, s, val] = rgb2hsv(d[i], d[i+1], d[i+2]);
+    const diff = Math.min(Math.abs(h - hue), 360 - Math.abs(h - hue));
+    if (diff < 20 && s > 0.45 && val > 0.3) n++;
+  }
+  return n / (d.length / 4) > 0.2;
+}
+
+function drawShot(x, y, hit){
+  ctx.strokeStyle = hit ? '#ff1744' : '#ffee58';
+  ctx.lineWidth = 5; ctx.shadowColor = ctx.strokeStyle; ctx.shadowBlur = 15;
+  ctx.beginPath(); ctx.moveTo(fx.width / 2, fx.height); ctx.lineTo(x, y); ctx.stroke();
+  ctx.beginPath(); ctx.arc(x, y, hit ? 30 : 12, 0, 7); ctx.stroke();
+  setTimeout(() => ctx.clearRect(0, 0, fx.width, fx.height), 150);
+}
+
+function torch(){
+  if (!track || !track.getCapabilities || !track.getCapabilities().torch) return;
+  track.applyConstraints({advanced: [{torch: true}]}).catch(() => {});
+  setTimeout(() => track.applyConstraints({advanced: [{torch: false}]}).catch(() => {}), 100);
+}
+
+fx.addEventListener('pointerdown', e => {
+  const d = sample(e.clientX, e.clientY);
+  if (!d) return;
+  if (calibrating) {
+    let x = 0, y = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      const [h, s] = rgb2hsv(d[i], d[i+1], d[i+2]);
+      x += Math.cos(h * Math.PI / 180) * s; y += Math.sin(h * Math.PI / 180) * s;
+    }
+    hue = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+    calibrating = false; say('رنگ هدف ذخیره شد'); return;
+  }
+  if (!playing || Date.now() - lastShot < 600) return;
+  lastShot = Date.now();
+  const hit = isHit(d);   // قبل از روشن شدن فلاش خوانده شده
+  drawShot(e.clientX, e.clientY, hit); beep(600, 0.15); torch();
+  if (!hit) return;
+  say('خورد! 🎯');
+  if (solo) { foeHp--; hud(); if (!foeHp) end('بردی! 🏆'); }
+  else if (conn && conn.open) conn.send({type: 'hit'});
+});
+
+function end(text){ playing = false; say(text); clearTimeout(say.t); }
+
+function setup(c){
+  conn = c;
+  c.on('open', begin);
+  c.on('data', m => {
+    if (m.type === 'hit' && playing) {
+      hp--; hud(); beep(120, 0.5);
+      if (navigator.vibrate) navigator.vibrate(300);
+      document.body.style.opacity = 0.3; setTimeout(() => document.body.style.opacity = 1, 200);
+      c.send({type: 'hp', hp});
+      if (!hp) end('باختی 💀'); else say('تیر خوردی!');
+    }
+    if (m.type === 'hp') { foeHp = m.hp; hud(); if (!foeHp) end('بردی! 🏆'); }
+    if (m.type === 'again') begin();
+  });
+  c.on('close', () => end('اتصال قطع شد، صفحه را دوباره باز کنید'));
+}
+
+function newPeer(id){
+  if (!window.Peer) { $('status').textContent = 'کتابخانه اتصال لود نشد؛ اینترنت را بررسی کنید.'; return null; }
+  if (peer) peer.destroy();
+  peer = id ? new Peer(id) : new Peer();
+  peer.on('error', e => $('status').textContent = 'خطای اتصال: ' + e.type + ' — دوباره امتحان کنید');
+  return peer;
+}
+
+$('solo').onclick = async () => { hue = +$('color').value; if (await startCamera()) { solo = true; begin(); } };
+
+$('host').onclick = async () => {
+  hue = +$('color').value; if (!await startCamera()) return;
+  const code = Math.floor(1000 + Math.random() * 9000);
+  if (!newPeer(PREFIX + code)) return;
+  solo = false; $('status').textContent = 'در حال ساخت اتاق...';
+  peer.on('open', () => $('status').textContent = 'کد اتاق: ' + code + ' — منتظر حریف...');
+  peer.on('connection', c => { if (conn && conn.open) c.close(); else setup(c); });
+};
+
+$('join').onclick = async () => {
+  hue = +$('color').value;
+  // تبدیل ارقام فارسی و عربی به انگلیسی
+  const code = $('code').value.trim().replace(/[۰-۹٠-٩]/g, ch => ch.charCodeAt(0) & 15);
+  if (!code) { $('status').textContent = 'کد اتاق را وارد کنید'; return; }
+  if (!await startCamera() || !newPeer()) return;
+  solo = false; $('status').textContent = 'در حال اتصال...';
+  peer.on('open', () => setup(peer.connect(PREFIX + code, {reliable: true})));
+};
+
+$('cal').onclick = () => { calibrating = true; say('روی مقوای هدف بزن'); };
+$('again').onclick = () => { if (!solo && conn && conn.open) conn.send({type: 'again'}); begin(); };
+</script>
+</body>
+</html>
